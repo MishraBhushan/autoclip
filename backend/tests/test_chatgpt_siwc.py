@@ -87,6 +87,7 @@ def siwc_env(tmp_path, monkeypatch):
         "last_responses_payload": None,
         "last_nonce": None,
         "revoked_tokens": [],
+        "model_list_requests": 0,
     }
 
     def sign_id_token(client_id: str, nonce: str | None = None, sub: str = "user-sub-1", email: str = "alice@example.com"):
@@ -134,6 +135,7 @@ def siwc_env(tmp_path, monkeypatch):
                 self._json(200, {"keys": [pub_jwk]})
                 return
             if parsed.path == "/v1/models":
+                state["model_list_requests"] = int(state["model_list_requests"]) + 1
                 auth = self.headers.get("Authorization", "")
                 if auth != f"Bearer {state['access_token']}":
                     self._json(401, {"error": {"code": "invalid_token", "message": "expired"}})
@@ -141,11 +143,11 @@ def siwc_env(tmp_path, monkeypatch):
                 self._json(
                     200,
                     {
-                        "models": [
+                        "models": state.get("listed_models", [
                             {"slug": "gpt-5", "display_name": "GPT-5", "visibility": "list"},
                             {"slug": "gpt-5-mini", "display_name": "GPT-5 Mini", "visibility": "list"},
                             {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide"},
-                        ]
+                        ])
                     },
                 )
                 return
@@ -332,6 +334,86 @@ def test_siwc_cancel_ignores_late_callback(siwc_env):
     assert chatgpt_siwc.get_status("chatgpt_subscription")["connected"] is False
 
 
+def test_settings_discovery_uses_signed_in_account_without_an_api_key(siwc_env, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.v1.settings import router
+    from backend.core import model_registry
+
+    _complete_browser_sign_in(siwc_env)
+    siwc_env["state"]["listed_models"] = [
+        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+        {"slug": "internal-hidden", "visibility": "hide"},
+    ]
+
+    async def metadata():
+        return None
+
+    monkeypatch.setattr(model_registry, "_ensure_metadata", metadata)
+    monkeypatch.setattr(ai_models, "for_editing", lambda: ai_models.ModelSettings())
+    app = FastAPI()
+    app.include_router(router)
+    connection = {"id": "chatgpt_subscription", "name": "ChatGPT", "provider": "chatgpt_subscription"}
+    before = siwc_env["state"]["model_list_requests"]
+    with TestClient(app) as client:
+        result = client.post("/settings/ai-models/discover", json={"connection": connection, "refresh": True})
+        assert result.status_code == 200
+        listing = result.json()
+        assert listing["source"] == "live"
+        assert not listing.get("preview")
+        assert [row["id"] for row in listing["models"]] == ["gpt-6.2-sol"]
+        assert listing["models"][0]["analysis"] is True
+        assert listing["models"][0]["image"] is False
+        assert listing["models"][0]["asr"] is False
+        assert siwc_env["state"]["model_list_requests"] == before + 1
+        assert "siwc-access" not in result.text
+
+        # The same connection ID must not retain the previous account's catalog.
+        siwc_env["state"]["listed_models"] = [{"slug": "next-account-model", "visibility": "list"}]
+        changed = client.post("/settings/ai-models/discover", json={"connection": connection})
+        assert [row["id"] for row in changed.json()["models"]] == ["next-account-model"]
+        assert changed.json()["models"][0]["analysis"] is True
+
+        chatgpt_siwc.disconnect("chatgpt_subscription")
+        disconnected = client.post("/settings/ai-models/discover", json={"connection": connection})
+        assert disconnected.status_code == 200
+        assert disconnected.json()["models"] == []
+        assert disconnected.json()["warning"]
+
+
+@pytest.mark.parametrize('supports_vision', [None, False, True])
+def test_settings_oauth_discovery_respects_channel_vision_probe(siwc_env, monkeypatch, supports_vision):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.v1.settings import router
+    from backend.core import model_registry
+
+    _complete_browser_sign_in(siwc_env)
+    siwc_env['state']['listed_models'] = [
+        {'slug': 'gpt-4o', 'visibility': 'list'},
+        {'slug': 'gpt-5-codex', 'visibility': 'list'},
+    ]
+
+    async def metadata():
+        return None
+
+    monkeypatch.setattr(model_registry, '_ensure_metadata', metadata)
+    monkeypatch.setattr(ai_models, 'for_editing', lambda: ai_models.ModelSettings())
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.post('/settings/ai-models/discover', json={'connection': {
+            'id': 'chatgpt_subscription', 'name': 'ChatGPT', 'provider': 'chatgpt_subscription',
+            'supports_vision': supports_vision,
+        }})
+
+    assert response.status_code == 200
+    models = {model['id']: model for model in response.json()['models']}
+    assert models['gpt-4o']['capability'] == ('multimodal' if supports_vision is True else 'text')
+    assert models['gpt-5-codex']['capability'] == 'text'
+    assert all(model['analysis'] and not model['image'] and not model['asr'] for model in models.values())
+
+
 def test_siwc_refresh_on_401_and_invalid_grant_marks_reauth(siwc_env):
     _complete_browser_sign_in(siwc_env)
     siwc_env["state"]["responses_401_once"] = True
@@ -365,6 +447,63 @@ def test_siwc_refresh_on_401_and_invalid_grant_marks_reauth(siwc_env):
     qs = {k: v[0] for k, v in parse_qs(urlsplit(restarted["auth_url"]).query).items()}
     assert qs["client_id"] == "oaiapp_dyn_12345"
     chatgpt_siwc.cancel_sign_in(restarted["attempt_id"])
+
+
+def test_settings_connection_test_uses_oauth_responses(siwc_env, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.v1.settings import router
+
+    _complete_browser_sign_in(siwc_env)
+    monkeypatch.setattr(ai_models, "for_editing", lambda: ai_models.ModelSettings())
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.post('/settings/ai-models/test', json={
+            'connection': {'id': 'chatgpt_subscription', 'name': 'ChatGPT', 'provider': 'chatgpt_subscription'},
+            'model': 'gpt-6.2-sol', 'purpose': 'analysis', 'probe_kind': 'quick', 'vision': False,
+        })
+    assert response.status_code == 200
+    assert response.json()['success'] is True, response.json()
+
+
+@pytest.mark.parametrize('job_budget', [None, 30.0])
+def test_subscription_provider_production_call_reaches_responses(siwc_env, job_budget):
+    from contextlib import nullcontext
+    from backend.core.job_budget import bound_clip_job
+    from backend.core.llm_providers import ChatGPTSubscriptionProvider
+
+    _complete_browser_sign_in(siwc_env)
+    provider = ChatGPTSubscriptionProvider(model_name='gpt-5', base_url=siwc_env['api_base'])
+    budget = bound_clip_job(job_budget) if job_budget is not None else nullcontext()
+    with budget:
+        result = provider.call('Select the clearest clip.', input_data='A short transcript.')
+
+    assert result.content == 'Hello OK'
+    sent = siwc_env['state']['last_responses_payload']
+    assert sent['model'] == 'gpt-5'
+    assert sent['stream'] is True
+    assert sent['store'] is False
+
+
+@pytest.mark.parametrize('encoding', [None, 'ISO-8859-1', 'utf-8'])
+def test_responses_stream_decodes_utf8_bytes_without_response_encoding(encoding):
+    from backend.core.openai_responses_transport import _parse_sse_response
+
+    text = 'Grüße 你好'
+    events = [
+        {'type': 'response.output_text.delta', 'delta': text},
+        {'type': 'response.completed', 'response': {'model': 'gpt-6.2-sol', 'output': []}},
+    ]
+    response = requests.Response()
+    response.status_code = 200
+    response.headers['Content-Type'] = 'text/event-stream'
+    response.encoding = encoding
+    response._content = ''.join('data: ' + json.dumps(event, ensure_ascii=False) + '\n\n' for event in events).encode('utf-8')
+    response._content_consumed = True
+
+    result = _parse_sse_response(response, model='gpt-6.2-sol', has_images=False)
+    assert result.content == text
 
 
 def test_responses_transport_retries_cloudflare_520_and_classifies_429_and_vision_reject(siwc_env):

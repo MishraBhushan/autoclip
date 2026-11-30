@@ -977,12 +977,13 @@ class ChatGPTSubscriptionProvider(LLMProvider):
         self.base_url = str(kwargs.get("base_url") or chatgpt_siwc.get_config().api_base).rstrip("/")
 
     def call(self, prompt: str, input_data: Any = None, **kwargs) -> LLMResponse:
+        from backend.core.job_budget import clip_job_read_timeout
         from backend.core.openai_responses_transport import ResponsesTransportError, call_responses_stream
         from backend.services import chatgpt_siwc
 
         model = self.request_model()
         full_input = self._build_full_input(prompt, input_data)
-        timeout = _http_timeout(LLM_READ_TIMEOUT_SEC)
+        timeout = clip_job_read_timeout(LLM_READ_TIMEOUT_SEC)
         try:
             result = call_responses_stream(
                 api_base=self.base_url,

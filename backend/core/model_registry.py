@@ -560,6 +560,19 @@ async def _discover_from_provider(connection, refresh=False):
     from backend.services.ai_model_settings import chat_endpoint
     from backend.core.llm_providers import is_local_url
     endpoint = chat_endpoint(connection, '')
+    if endpoint.get('auth_mode') == 'oauth_siwc':
+        from backend.services import chatgpt_siwc
+        try:
+            account_models = await asyncio.to_thread(chatgpt_siwc.list_models, connection.id)
+        except chatgpt_siwc.SIWCError as exc:
+            return {'models': [], 'source': 'live', 'preview': False,
+                    'updated_at': None, 'warning': exc.message}
+        # A listed model establishes text inference, not channel vision support.
+        # Fetch afresh so account changes cannot reuse another account's catalog.
+        inputs = ['text', 'image'] if connection.supports_vision is True else ['text']
+        raw = [{**item, 'input_modalities': inputs, 'output_modalities': ['text']} for item in account_models]
+        return {'models': _records(connection, raw, _read()), 'source': 'live',
+                'preview': False, 'updated_at': time.time()}
     public = await _infistar_public(refresh) if _is_infistar(connection) else None
     local = connection.provider in {'ollama', 'lmstudio'} or (connection.base_url and is_local_url(connection.base_url))
     if not endpoint['api_key'] and not endpoint.get('http_headers') and not local:

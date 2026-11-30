@@ -335,9 +335,13 @@ def _parse_sse_response(response: requests.Response, *, model: str, has_images: 
             )
         return False
 
-    for raw_line in response.iter_lines(decode_unicode=True):
+    # SSE is UTF-8. Requests may otherwise leave event-stream lines as bytes or
+    # apply a legacy text encoding when the response omits a charset.
+    for raw_line in response.iter_lines(decode_unicode=False):
         if raw_line is None:
             continue
+        if isinstance(raw_line, bytes):
+            raw_line = raw_line.decode('utf-8', errors='replace')
         line = raw_line.rstrip("\r")
         if line == "":
             if data_lines:
